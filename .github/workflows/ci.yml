@@ -1,21 +1,149 @@
 name: CI
+
 on:
+  push:
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+# One run per branch or PR. A new push cancels the old run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  HUSKY: '0'
 
 jobs:
-  build-and-test:
+  quality:
+    name: Lint, format, typecheck, build
     runs-on: ubuntu-latest
-    env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
-      JWT_SECRET: ci-test-secret-not-for-production
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version-file: .nvmrc
+          cache: npm
       - run: npm ci
-      - run: npm run prisma:generate
+      - run: npm run prisma:validate
       - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+
+  test:
+    name: Tests (Postgres 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Tests must run against a real database (docs/09-test-plann.md 9.1.2, D-32).
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: garage_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d garage_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/garage_test
+      JWT_ACCESS_SECRET: ci-only-access-secret-not-for-production-use
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Fails the build if the database is unreachable or a migration is broken.
+      - name: Apply migrations
+        run: npm run prisma:deploy
+      # Fails if schema.prisma has changes with no migration (docs/04-database.md 4.8).
+      - name: Check for a missing migration
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - run: npm run test:coverage
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+
+  security:
+    name: Dependency audit and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: npm audit (high and critical fail the build)
+        run: npm audit --audit-level=high
+      # Secret scan in CI (docs/07-folder-structure.md 7.6, NFR-24).
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --redact --verbose --exit-code 1
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [quality]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: garage_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d garage_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          tags: garage-backend:ci
+          load: true
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test the image
+        run: |
+          docker run -d --name api --network host \
+            -e DATABASE_URL=postgresql://postgres:postgres@localhost:5432/garage_ci \
+            -e JWT_ACCESS_SECRET=ci-only-access-secret-not-for-production-use \
+            -e PORT=3000 \
+            garage-backend:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3000/ready; then echo; break; fi
+            sleep 1
+          done
+          curl -fsS http://localhost:3000/ready
+          test "$(docker inspect -f '{{.Config.User}}' garage-backend:ci)" = "node"
+      - name: Container logs
+        if: always()
+        run: docker logs api || true

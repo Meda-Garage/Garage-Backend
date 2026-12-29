@@ -1,69 +1,94 @@
+import cookieParser from 'cookie-parser';
+import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
-import cors from 'cors';
-import pinoHttp from 'pino-http';
-import { randomUUID } from 'crypto';
-import type { IncomingMessage } from 'http';
-
-// Utilities & Configs
+import { pinoHttp } from 'pino-http';
 import { env } from './config/env.js';
-import logger from './utils/logger.js';
-import ApiError from './utils/ApiError.js';
-import { SuccessResponse } from './utils/ApiResponse.js'; // 🟢 For health check alignment
-import { HTTP_STATUS } from './constants/index.js';
-
-// Middlewares & Routes
-import { defaultLimiter } from './middlewares/rateLimiter.middleware.js';
+import { CSRF_HEADER, ERROR_CODE, HTTP_STATUS } from './constants/index.js';
+import csrfProtection from './middlewares/csrf.middleware.js';
 import errorMiddleware from './middlewares/error.middleware.js';
+import { defaultLimiter } from './middlewares/rate-limit.middleware.js';
+import requestId, { REQUEST_ID_HEADER } from './middlewares/request-id.middleware.js';
+import systemRouter from './routes/system.routes.js';
 import router from './routes/index.js';
+import ApiError from './utils/api-error.js';
+import logger from './utils/logger.js';
 
-const app = express();
+/** Builds the Express app. No `listen` here (see server.ts). */
+export const createApp = () => {
+  const app = express();
 
-// 🟢 2. Generate and bind Correlation Request IDs
-app.use((req, res, next) => {
-  req.id = randomUUID();
-  res.setHeader('X-Request-Id', req.id);
-  next();
-});
+  // Real client IP behind N proxies (rate limiting and logs depend on it).
+  app.set('trust proxy', env.TRUST_PROXY_HOPS);
+  app.disable('x-powered-by');
 
-// 🟢 3. Link Express Request IDs directly to Pino logs
-app.use((pinoHttp as any)({
-  logger,
-  genReqId: (req: IncomingMessage) => (req as any).id || randomUUID(),
-}));
+  app.use(requestId);
+  app.use(
+    pinoHttp({
+      logger,
+      genReqId: (req) => req.id,
+      customProps: (req) => ({ clientRequestId: (req as express.Request).clientRequestId }),
+      customLogLevel: (_req, res, err) =>
+        err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+      autoLogging: { ignore: (req) => req.url === '/health' || req.url === '/ready' },
+    }),
+  );
 
-// 🛡️ Security Middlewares
-app.use(helmet());
-app.use(
-  cors({
-    origin: env.NODE_ENV === 'production'
-      ? ['https://yourdomain.com', 'https://app.yourdomain.com']
-      : '*',
-    credentials: true,
-  })
-);
-app.use(defaultLimiter);
+  // Security headers. This is a JSON API, so the strictest CSP is fine.
+  app.use(
+    helmet({
+      contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
+    }),
+  );
+  app.use((_req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex');
+    next();
+  });
 
-// 📦 Body Parsing Configurations
-app.use(express.json({ limit: '10kb' }));
-app.use(express.urlencoded({ extended: true, limit: '10kb' }));
+  // CORS: only the web dashboards, exact origins, cookies allowed (docs/05-api-spec.md 5.1).
+  app.use(
+    cors({
+      origin: env.CORS_ORIGINS,
+      credentials: true,
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'Accept-Language',
+        'Idempotency-Key',
+        CSRF_HEADER,
+        REQUEST_ID_HEADER,
+      ],
+      exposedHeaders: [REQUEST_ID_HEADER, 'Retry-After'],
+      maxAge: 600,
+    }),
+  );
 
-// 🚀 Core Application Routing Paths
-app.use('/api/v1', router);
+  // Health checks come before the rate limiter so load balancers are never blocked.
+  app.use(systemRouter);
 
-// 🟢 4. Realignment of Health Check Endpoint to your Design System Shell
-app.get('/health', (req, res) => {
-  return res
-    .status(HTTP_STATUS.OK)
-    .json(new SuccessResponse(HTTP_STATUS.OK, 'Server is running healthily', { status: 'ok' }));
-});
+  app.use(defaultLimiter);
+  app.use(express.json({ limit: '16kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+  app.use(cookieParser());
+  app.use(csrfProtection);
 
-// 🔍 404 Route Catch-All Handling
-app.use((req, res, next) => {
-  next(new ApiError(HTTP_STATUS.NOT_FOUND, `Route ${req.method} ${req.path} not found`));
-});
+  app.use('/api/v1', router);
 
-// 🛡️ Global Unified Error Interceptor Pipeline
-app.use(errorMiddleware);
+  app.use((req, _res, next) => {
+    next(
+      new ApiError(
+        HTTP_STATUS.NOT_FOUND,
+        ERROR_CODE.NOT_FOUND,
+        `Route ${req.method} ${req.path} not found`,
+      ),
+    );
+  });
+
+  app.use(errorMiddleware);
+
+  return app;
+};
+
+const app = createApp();
 
 export default app;

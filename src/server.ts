@@ -1,120 +1,92 @@
-import { Server } from 'http';
+import type { Server } from 'node:http';
 import app from './app.js';
-import { env } from './config/env.js';
 import { prisma } from './config/db.js';
+import { env } from './config/env.js';
 import logger from './utils/logger.js';
 
-let server: Server;
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+let server: Server | undefined;
+let shuttingDown = false;
 
 /**
- * 🛡️ Handles Graceful Shutdown of the application stack
- * Prevents requests from cutting mid-flight during scaling or deployments
+ * Graceful shutdown: stop taking new connections, let open requests finish,
+ * close the database pool, then exit. Forces exit after 10 seconds.
  */
-let isShuttingDown = false;
-let cleanupStarted = false; // guards cleanupAndExit specifically, separate from handleShutdown gating
-
-const handleShutdown = async (signal: string) => {
-  if (isShuttingDown) {
-    logger.warn(`Received ${signal} again — shutdown already in progress, ignoring.`);
+const shutdown = (reason: string, exitCode: number) => {
+  if (shuttingDown) {
+    logger.warn({ reason }, 'Shutdown already in progress');
     return;
   }
-  isShuttingDown = true;
+  shuttingDown = true;
+  logger.warn({ reason }, 'Shutting down');
 
-  logger.warn(`Received ${signal}. Starting graceful shutdown pipeline...`);
+  const forceExit = setTimeout(() => {
+    logger.fatal('Graceful shutdown took too long, forcing exit');
+    server?.closeAllConnections();
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  forceExit.unref();
 
-  const cleanupAndExit = async (exitCode: number): Promise<void> => {
-    // Prevent double-execution if both the timer and server.close() callback fire
-    if (cleanupStarted) {
-      logger.warn('Cleanup already in progress/completed — ignoring duplicate call.');
-      return;
-    }
-    cleanupStarted = true;
-
-    clearTimeout(forceExitTimer);
-
-    let finalExitCode = exitCode;
+  const closeDatabase = async (code: number) => {
     try {
       await prisma.$disconnect();
-      logger.info('Database disconnected successfully');
+      logger.info('Database disconnected');
     } catch (err) {
-      logger.error(err, 'Database disconnect failed');
-      finalExitCode = 1;
-    } finally {
-      process.exit(finalExitCode);
+      logger.error({ err }, 'Database disconnect failed');
+      code = 1;
     }
+    process.exit(code);
   };
 
-  const forceExitTimer = setTimeout(() => {
-    logger.fatal('Graceful shutdown exceeded 10s. Forcing emergency cleanup...');
-    // Drop any remaining open/keep-alive sockets before bailing out
-    if (server) {
-      try {
-        server.closeAllConnections();
-      } catch (err) {
-        logger.error(err, 'Failed to force-close remaining connections');
-      }
-    }
-    void cleanupAndExit(1);
-  }, 10_000);
-  forceExitTimer.unref(); // don't let this timer itself keep the process alive
-
   if (!server) {
-    await cleanupAndExit(0);
+    void closeDatabase(exitCode);
     return;
   }
 
-  // Immediately drop idle keep-alive sockets so server.close() doesn't just
-  // sit around for the full 10s waiting on connections nobody is using.
-  // (Node 18.2+; safe-guarded in case of older runtimes)
-  if (typeof server.closeIdleConnections === 'function') {
-    server.closeIdleConnections();
-  }
-
-  server.close(async (err) => {
-    if (err) {
-      logger.error(err, 'Error closing HTTP server');
-      await cleanupAndExit(1);
-      return;
-    }
-    logger.info('HTTP server closed — no longer accepting connections');
-    await cleanupAndExit(0);
+  server.close((err) => {
+    if (err) logger.error({ err }, 'Error while closing the HTTP server');
+    else logger.info('HTTP server closed');
+    void closeDatabase(err ? 1 : exitCode);
   });
+  // Drop idle keep-alive sockets so close() does not wait for them.
+  server.closeIdleConnections();
 };
 
-process.on('SIGTERM', () => handleShutdown('SIGTERM'));
-process.on('SIGINT', () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+process.on('SIGINT', () => shutdown('SIGINT', 0));
 
-// Catch-all safety nets: without these, an uncaught error or unhandled
-// rejection outside a request handler crashes the process without ever
-// running the graceful shutdown / DB disconnect path above.
+// A crash outside a request handler: log it and exit with an error code.
 process.on('uncaughtException', (err) => {
-  logger.fatal(err, 'Uncaught exception — initiating shutdown');
-  void handleShutdown('uncaughtException');
+  logger.fatal({ err }, 'Uncaught exception');
+  shutdown('uncaughtException', 1);
 });
-
 process.on('unhandledRejection', (reason) => {
-  logger.fatal(reason, 'Unhandled promise rejection — initiating shutdown');
-  void handleShutdown('unhandledRejection');
+  logger.fatal({ err: reason }, 'Unhandled promise rejection');
+  shutdown('unhandledRejection', 1);
 });
 
-/**
- * 🚀 Boosts the Application runtime
- */
-const startServer = async () => {
+const start = async () => {
   try {
-    // Establish database verification checks early
     await prisma.$connect();
-    logger.info('Database connections established successfully');
-
-    // Capture the running listener state instance
-    server = app.listen(env.PORT, () => {
-      logger.info(`Server running on port ${env.PORT} in ${env.NODE_ENV} mode`);
-    });
-  } catch (error) {
-    logger.fatal(error, 'Failed to initialize system core startup layers');
-    await prisma.$disconnect();
+    logger.info('Database connected');
+  } catch (err) {
+    logger.fatal({ err }, 'Could not connect to the database');
     process.exit(1);
   }
+
+  server = app.listen(env.PORT, (err?: Error) => {
+    if (err) {
+      logger.fatal({ err }, 'HTTP server failed to start');
+      process.exit(1);
+    }
+    logger.info(`Server listening on port ${env.PORT} (${env.NODE_ENV})`);
+  });
+
+  // Keep-alive must be longer than the load balancer idle timeout (often 60s).
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 30_000;
 };
 
-startServer();
+void start();

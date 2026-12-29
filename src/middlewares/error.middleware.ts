@@ -1,29 +1,79 @@
-import { Request, Response, NextFunction } from 'express';
-import ApiError from '../utils/ApiError.js';
-import { ErrorResponse } from '../utils/ApiResponse.js'; // 🟢 Using the dedicated ErrorResponse variant
-import logger from '../utils/logger.js';
+import type { NextFunction, Request, Response } from 'express';
 import { env } from '../config/env.js';
+import { ERROR_CODE, HTTP_STATUS } from '../constants/index.js';
+import ApiError from '../utils/api-error.js';
+import { ErrorResponse } from '../utils/response.js';
 
-const errorMiddleware = (err: Error, req: Request, res: Response, next: NextFunction) => {
-  // 1. Log the full Error Object (Pino captures the full stack trace cleanly)
-  logger.error(err, `[${req.method}] ${req.path}`);
+/** Errors thrown by body-parser (express.json) carry `type` and `status`. */
+interface HttpLikeError extends Error {
+  status?: number;
+  statusCode?: number;
+  type?: string;
+  expose?: boolean;
+}
 
-  // 2. Handle Known/Expected Operational Errors (ApiError)
-  if (err instanceof ApiError) {
-    return res
-      .status(err.statusCode)
-      .json(new ErrorResponse(err.statusCode, err.message, err.errors));
+const toApiError = (err: HttpLikeError): ApiError | undefined => {
+  if (err instanceof ApiError) return err;
+
+  switch (err.type) {
+    case 'entity.parse.failed':
+      return new ApiError(
+        HTTP_STATUS.BAD_REQUEST,
+        ERROR_CODE.INVALID_JSON,
+        'Request body is not valid JSON',
+      );
+    case 'entity.too.large':
+      return new ApiError(
+        HTTP_STATUS.PAYLOAD_TOO_LARGE,
+        ERROR_CODE.PAYLOAD_TOO_LARGE,
+        'Request body is too large',
+      );
   }
 
-  // 3. Handle Unknown/Unexpected System Crashes (e.g., Database connection drops, syntax bugs)
-  // 🛡️ Critical Security Step: Hide native system crash details from clients in production
-  const errorMessage = env.NODE_ENV === 'production' 
-    ? 'Internal server error' 
-    : err.message;
+  // Other 4xx errors from Express libraries that are marked safe to show.
+  const status = err.status ?? err.statusCode;
+  if (status && status >= 400 && status < 500 && err.expose) {
+    const code = status === HTTP_STATUS.NOT_FOUND ? ERROR_CODE.NOT_FOUND : ERROR_CODE.BAD_REQUEST;
+    return new ApiError(status, code, err.message);
+  }
+  return undefined;
+};
 
+// Express needs all 4 arguments to treat this as an error handler.
+const errorMiddleware = (err: HttpLikeError, req: Request, res: Response, _next: NextFunction) => {
+  const requestId = String(req.id);
+  const known = toApiError(err);
+
+  if (known) {
+    // pino-http already logs the 4xx response line; keep details at debug level.
+    req.log?.debug({ err, errorCode: known.errorCode }, known.message);
+    return res
+      .status(known.statusCode)
+      .json(
+        new ErrorResponse(
+          known.statusCode,
+          known.message,
+          known.errorCode,
+          known.details,
+          requestId,
+        ),
+      );
+  }
+
+  // Unexpected error: log everything, show the client nothing internal.
+  req.log?.error({ err }, 'Unhandled error');
+  const message = env.NODE_ENV === 'production' ? 'Internal server error' : err.message;
   return res
-    .status(500)
-    .json(new ErrorResponse(500, errorMessage, []));
+    .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
+    .json(
+      new ErrorResponse(
+        HTTP_STATUS.INTERNAL_SERVER_ERROR,
+        message,
+        ERROR_CODE.INTERNAL_ERROR,
+        [],
+        requestId,
+      ),
+    );
 };
 
 export default errorMiddleware;

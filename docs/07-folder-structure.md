@@ -68,6 +68,27 @@ Note on folder name: the team template uses `middlewares/` (AGENTS.md in the wor
 
 The folder tree (old 7.1.1) is now in 7.0.
 
+### 7.1.1a Root and tooling files (this repository)
+
+| File | Purpose |
+|---|---|
+| Dockerfile | Multi-stage build. `runtime` target (non-root, production deps only, health check) and `migrate` target (`prisma migrate deploy`) |
+| .dockerignore | Keeps `.env`, `.git`, tests and docs out of the image |
+| docker-compose.yml | Local Postgres 16. Profile `app` adds the migrate job and the API |
+| prisma.config.ts | Prisma CLI config (schema and migrations paths, `DATABASE_URL`) |
+| eslint.config.js | ESLint flat config (typescript-eslint, Prettier compatible) |
+| vitest.config.ts | Test config and safe test env values |
+| commitlint.config.js | Conventional Commits rules for the `commit-msg` hook |
+| .husky/pre-commit | lint-staged (ESLint and Prettier on staged files) |
+| .husky/commit-msg | commitlint |
+| .husky/pre-push | Lint, format check, typecheck and all tests |
+| .github/workflows/ci.yml | Quality, tests on Postgres 16, audit and secret scan, Docker image smoke test |
+| .github/workflows/pr-policy.yml | Checks the PR description sections |
+| .github/pull_request_template.md | PR description template that passes the PR policy |
+| .github/dependabot.yml | Weekly updates for npm, GitHub Actions and Docker |
+| .editorconfig, .gitattributes, .prettierignore | Line endings and formatting |
+| tests/helpers/testApp.ts | Small Express app with the real middlewares for HTTP tests (helper, not a mirror test) |
+
 ### 7.1.2 Layer rules (checked in review)
 
 | Layer | May call | Must not |
@@ -115,6 +136,12 @@ Repo layer note (7.1.2): the team's template calls Prisma from services directly
 | src/security/signed-url.ts | Util | 15-minute signed URLs for private files (FR-247) | storage | tests/security/signed-url.test.ts |
 | src/security/totp.ts | Util | TOTP and recovery code hashes | otplib | tests/security/totp.test.ts |
 | src/security/common-passwords.ts | Data | 1,000 common passwords (FR-010) | — | tests/security/common-passwords.test.ts |
+| src/utils/auth-cookies.ts | Util | Set and clear the access, refresh and csrf cookies (controllers only) | — | tests/utils/auth-cookies.test.ts |
+| src/middlewares/csrf.middleware.ts | Middleware | CSRF double submit: `X-CSRF-Token` must match the `csrf` cookie on cookie-authenticated writes | — | tests/middlewares/csrf.middleware.test.ts |
+| src/config/db.ts | Config | Prisma client with the pg driver adapter | — | — |
+| src/constants/index.ts | Constants | HTTP status, error codes (5.5), roles, cookie names | — | — |
+| src/routes/system.routes.ts | Routes | `GET /health` (liveness) and `GET /ready` (database check) | — | tests/routes/system.routes.test.ts |
+| src/generated/prisma/ | Generated | Prisma client output. Not in Git; made by `prisma generate` | — | — |
 
 ### 7.1.4 Backend files: catalog, listings and merchant
 

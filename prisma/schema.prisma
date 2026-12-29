@@ -1,5 +1,14 @@
+// Prisma schema for the Meda Garage backend.
+// The data model is described in docs/04-database.md.
+// Every schema change needs a migration in the same PR (docs/04-database.md, 4.8).
+
 generator client {
-  provider = "prisma-client-js"
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
 }
 
 datasource db {

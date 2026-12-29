@@ -1,0 +1,19 @@
+# Keep the build context small and never send secrets to the Docker daemon.
+.git
+.github
+.husky
+.vscode
+.idea
+node_modules
+dist
+coverage
+src/generated
+docs
+tests
+*.md
+*.log
+.env
+.env.*
+!.env.example
+Dockerfile
+docker-compose*.yml

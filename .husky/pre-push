@@ -1,9 +1,15 @@
-#!/bin/sh
-git fetch origin main --quiet
+# Full checks before code leaves your machine.
+# Same steps as CI, minus the database tests and the Docker build.
+set -e
 
-if git rev-parse --verify origin/main >/dev/null 2>&1; then
-  npx vitest run --changed origin/main
-else
-  echo "origin/main not found — running full test suite once."
-  npm run test
-fi
+echo "pre-push: lint"
+npm run --silent lint
+
+echo "pre-push: format check"
+npm run --silent format:check
+
+echo "pre-push: typecheck"
+npm run --silent typecheck
+
+echo "pre-push: tests"
+npm test --silent
